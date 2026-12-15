@@ -53,6 +53,8 @@ def main():
     ap.add_argument("--max-seconds", type=int, default=0)
     ap.add_argument("--pause", type=float, default=0.1)
     ap.add_argument("--stop-after-empty", type=int, default=15)
+    ap.add_argument("--fresh-days", type=int, default=3,
+                    help="skip files whose last bar is within this many days of --end")
     args = ap.parse_args()
 
     end = args.end or pd.Timestamp.today().strftime("%Y-%m-%d")
@@ -67,6 +69,13 @@ def main():
         if args.max_seconds and time.time() - t0 > args.max_seconds:
             print(f"time budget reached at {i}", flush=True)
             break
+        if args.fresh_days:
+            try:
+                last = pd.read_parquet(fp, columns=["date"])["date"].max()
+                if last >= pd.Timestamp(end) - pd.Timedelta(days=args.fresh_days):
+                    continue
+            except Exception:
+                pass
         sym = os.path.basename(fp)[:-len("-1d.parquet")]
         code = ("sh." if sym.endswith(".SH") else "sz.") + sym.split(".")[0]
         try:
@@ -101,7 +110,7 @@ def main():
             os.replace(tmp, fp)
             ok += 1
         time.sleep(args.pause)
-        if i % 50 == 0:
+        if i % 25 == 0:
             print(f"  {i}/{len(files)} ok={ok} fail={fail} "
                   f"{time.time()-t0:.0f}s", flush=True)
     bs.logout()
