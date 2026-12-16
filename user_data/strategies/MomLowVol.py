@@ -13,6 +13,15 @@
   3. 每月第一个交易日调仓：买 score 前 n_hold，卖出掉出前 n_exit 的
   4. 等权，每只 = 总权益 / n_hold，无止损无止盈（纯因子，慢换手）
 
+垃圾股过滤（默认开 ST/低价/低流动性，关趋势线）:
+  800 池本身只含当前在市指数成分股，退市股天然进不来，ST 也极少。
+  实测全窗 2016-2026（100 万）:
+    不过滤                 +363.4%  Sharpe 0.96  回撤 -22.7%
+    ST+低价+流动性         +323.1%  Sharpe 0.87  回撤 -25.7%
+    再加 250 日均线         +213.5%  Sharpe 0.66  回撤 -32.7%
+  趋势过滤把"跌破年线但随后反弹"的票全部排除，且熊市候选池几乎清空、
+  被迫集中在少数票上，所以回撤反而更大。默认关闭，需要时 trend_ma=250。
+
 执行层（第十二节实测，8100 笔）:
   次日开盘成交比回测假设的当日收盘便宜 6bp → 不需要额外扣执行成本；
   -1% 限价抢回调成交率仅 65%，年化 -3% → 必须市价单，不要挂限价。
@@ -39,11 +48,19 @@ class MomLowVol(IStrategy):
     # 组合
     n_hold: int = 100
     n_exit: int = 150          # 缓冲区：掉出前 150 才卖，避免边界抖动
+    # 垃圾股过滤（用户要求：ST、常年下跌、退市的一律不碰）
+    quality_filter: bool = True
+    exclude_st: bool = True
+    min_price: float = 3.0            # 低价股（面值退市风险）
+    min_amount: float = 5.0e7        # 20 日均成交额，流动性
+    trend_ma: int = 0                # >0 时要求站上该均线；250 实测 -0.30 Sharpe、回撤 +7pp
+
     monthly: bool = True      # 只在每月第一个交易日调仓
     entry_window: int = 3     # 调仓日之后仍可建仓的交易日数（防止先卖后买挤不出仓位）
     pool: tuple = ()
 
     FACTOR_COLS = ("mom", "vol")
+    FILTER_COLS = ("cl", "ma250", "amt20", "st")
 
     debug: bool = False
 
@@ -59,6 +76,12 @@ class MomLowVol(IStrategy):
         close = dataframe["close"]
         dataframe["mom"] = close.shift(21) / close.shift(252) - 1
         dataframe["vol"] = close.pct_change().rolling(60).std()
+        dataframe["cl"] = close
+        dataframe["ma250"] = close.rolling(self.trend_ma).mean()
+        dataframe["amt20"] = dataframe["amount"].rolling(20).mean()
+        dataframe["st"] = pd.to_numeric(
+            dataframe["isST"] if "isST" in dataframe else 0,
+            errors="coerce").fillna(0)
 
         dates = pd.to_datetime(dataframe["date"]).values
         if len(dates):
@@ -76,7 +99,7 @@ class MomLowVol(IStrategy):
                     col: pd.to_numeric(
                         dataframe[col], errors="coerce"
                     ).to_numpy(dtype=float)
-                    for col in self.FACTOR_COLS
+                    for col in self.FACTOR_COLS + self.FILTER_COLS
                 },
             }
         return dataframe
@@ -110,6 +133,17 @@ class MomLowVol(IStrategy):
             row = {col: data[col][idx] for col in self.FACTOR_COLS}
             if any(pd.isna(v) for v in row.values()):
                 continue
+            if self.quality_filter:
+                if self.exclude_st and data["st"][idx] >= 1:
+                    continue
+                px = data["cl"][idx]
+                if not np.isfinite(px) or px < self.min_price:
+                    continue
+                if data["amt20"][idx] < self.min_amount:
+                    continue
+                ma = data["ma250"][idx]
+                if self.trend_ma and (not np.isfinite(ma) or px < ma):
+                    continue
             snap[p] = row
         return snap
 
